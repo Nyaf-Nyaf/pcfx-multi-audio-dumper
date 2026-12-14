@@ -1,0 +1,7 @@
+binary ./out.bin
+name PCFX MULTI DUMPER
+maker HOMEBREW
+makerid TFX
+date 20261214
+country 1
+version 256
