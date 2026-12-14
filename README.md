@@ -175,6 +175,6 @@ make cd
 ### 本プロジェクトのライセンス
 本ソフトウェア（`main.c` および `decode_pcfx.py`）は **[MIT License](LICENSE)** の下で公開・提供されます。詳細は [Open Source Initiative の MIT License 解説ページ](https://opensource.org "MIT License Open Source Initiative") を参照してください。
 
-* 著作権表示例：`Copyright (c) 2026 <Nyaf-Nyaf>`（公開時はご自身の名前やハンドルネームに書き換えてください）
+* 著作権表示例：`Copyright (c) 2026 <Nyaf0039>`
 * 著作権表示と許諾表示を保持する限り、複製・改変・再配布・商用利用が自由に行えますが、本ソフトウェアは無保証であり、使用によって生じた損害について作者は一切の責任を負いません。
 * ビルド済み CD-ROM イメージには、MIT License の下で公開されている `libpcfx`（`liberis` 派生ライブラリ）のコードがリンクされています。詳細は [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) をご覧ください。
