@@ -175,6 +175,6 @@ Best practices learned from real-hardware testing to maximize dump reliability.
 ### Project License
 This software (`main.c` and `decode_pcfx.py`) is released and provided under the **[MIT License](LICENSE)**. For details, please refer to the [Open Source Initiative MIT License page](https://opensource.org "MIT License Open Source Initiative").
 
-* Copyright notice example: `Copyright (c) 2026 <Nyaf0039>` *(replace with your name or handle upon publication)*
+* Copyright notice example: `Copyright (c) 2026 <Nyaf0039>`
 * Permission is granted to freely use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, provided that the copyright and permission notices are retained. The software is provided "as is", without warranty of any kind, and the author assumes no liability for any damages arising from its use.
 * The pre-built CD-ROM binary links against `libpcfx` (derived from `liberis`), which is licensed under the MIT License. See [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) for details.
