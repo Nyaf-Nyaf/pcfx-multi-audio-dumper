@@ -5,8 +5,10 @@ import struct
 import sys
 import wave
 from bisect import bisect_left
+import array  # ファイル先頭の import 群に追加してください
 
 # PC-FX Multi Audio Dumper V2.1 用のwavからbinデータへ変換するツール
+# 2026/12/15 arrayを使用してメモリ節約、4xの変換精度向上
 # 2026/12/14 by にゃふ屋（にゃふ）：Nyaf-Ya (Nyaf)
 
 BLOCK_SIZE = 1024
@@ -51,9 +53,8 @@ def calc_crc16(data: bytes) -> int:
                 crc = (crc << 1) & 0xFFFF
     return crc
 
-
 def load_wav_channels(filepath: str):
-    """モノラル・ステレオ両対応：アクティブなチャンネルごとの(名前, サンプル配列)リストを返す"""
+    """モノラル・ステレオ両対応：arrayモジュールで省メモリ・高速にチャンネル分割する"""
     with wave.open(filepath, "rb") as wf:
         n_channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
@@ -62,12 +63,17 @@ def load_wav_channels(filepath: str):
         raw_data = wf.readframes(n_frames)
 
     if sampwidth == 2:
-        fmt = f"<{n_frames * n_channels}h"
-        samples = struct.unpack(fmt, raw_data)
+        samples = array.array("h")
+        samples.frombytes(raw_data)
+        if sys.byteorder != "little":
+            samples.byteswap()
     elif sampwidth == 1:
-        samples = [(b - 128) * 256 for b in raw_data]
+        samples = array.array("h", ((b - 128) * 256 for b in raw_data))
     else:
         raise ValueError(f"Unsupported bit depth: {sampwidth * 8}bit")
+
+    # raw_data を即座に解放してメモリを節約
+    del raw_data
 
     channels = []
     for ch in range(n_channels):
@@ -81,7 +87,9 @@ def load_wav_channels(filepath: str):
     return channels, framerate
 
 
-def extract_crossings(samples, threshold=80, min_gap=2.2):
+#def extract_crossings(samples, threshold=80, min_gap=2.2):
+# 1) extract_crossings のデフォルト min_gap を 2.2 -> 1.3 に緩和 20261215 4x
+def extract_crossings(samples, threshold=80, min_gap=1.3):
     """DCオフセット除去 ＋ サブサンプル線形補間付きのゼロクロス検出"""
     if not samples:
         return []
@@ -114,7 +122,6 @@ def extract_crossings(samples, threshold=80, min_gap=2.2):
 
     return crossings
 
-
 def decode_chunk_pll(cross_positions, known_spb=None):
     n_cross = len(cross_positions)
     if n_cross < 12000:
@@ -124,62 +131,82 @@ def decode_chunk_pll(cross_positions, known_spb=None):
     last_pos = cross_positions[-1]
     total_span = last_pos - first_pos
 
+    # 1) known_spb がある場合はその周辺を最優先で探索（ほとんどここで即決する）
     spb_candidates = []
     if known_spb is not None:
-        for step in range(-15, 16):
+        for step in (0, -1, 1, -2, 2, -3, 3, -5, 5, -8, 8, -12, 12):
             spb_candidates.append(known_spb + step * 0.001)
 
+    # 2) 初回チャンク、または known_spb で見つからなかった場合のみ全体長から探索
     adj_list = [0]
-    for d in range(1, 60):
+    for d in range(1, 35):
         adj_list.extend([-d, d])
     for adj in adj_list:
         spb_candidates.append(total_span / (10900.0 + adj))
 
+    # チャンクの総クロス数から適切なエッジ数しきい値を1つだけ自動決定
+    if n_cross >= 62000:
+        fast_edge_thresh = 9
+    elif n_cross >= 46000:
+        fast_edge_thresh = 7
+    else:
+        fast_edge_thresh = 5
+
     for spb in spb_candidates:
+        period_thresh = spb / 6.0
+
         for phase_step in range(16):
             start_pos = first_pos - (spb * 0.5) + (spb * phase_step / 16.0)
             num_bits = int((last_pos - start_pos) / spb) + 2
 
             counts = []
+            bits_period = []
+            border_indices = []
             c_idx = 0
             while c_idx < n_cross and cross_positions[c_idx] < start_pos:
                 c_idx += 1
 
             win_end = start_pos
-            for _ in range(num_bits):
+            for idx_b in range(num_bits):
                 win_end += spb
-                cnt = 0
+                first_c = c_idx
                 while c_idx < n_cross and cross_positions[c_idx] < win_end:
-                    cnt += 1
                     c_idx += 1
+                cnt = c_idx - first_c
                 counts.append(cnt)
 
-            for edge_thresh in (9, 8, 7, 6, 5):
-                bits = [1 if c >= edge_thresh else 0 for c in counts]
-                decoded = decode_uart_packet(bits)
-                if decoded is not None:
-                    return decoded, spb
+                if cnt >= 2:
+                    p_val = (cross_positions[c_idx - 1] - cross_positions[first_c]) / (cnt - 1)
+                else:
+                    p_val = spb
+
+                bits_period.append(1 if p_val <= period_thresh else 0)
+                if abs(p_val - period_thresh) < (period_thresh * 0.12):
+                    border_indices.append(idx_b)
+
+            # 1) 高精度な「平均周期判定 ＋ 1bit訂正」で試行
+            decoded = decode_uart_packet(bits_period, border_indices)
+            if decoded is not None:
+                return decoded, spb
+
+            # 2) 自動決定した最適な1しきい値で「エッジ回数判定」を試行
+            bits_cnt = [1 if c >= fast_edge_thresh else 0 for c in counts]
+            decoded = decode_uart_packet(bits_cnt)
+            if decoded is not None:
+                return decoded, spb
 
     return None, known_spb
 
 
-def read_uart_byte(bits, idx):
-    if idx + 10 > len(bits):
-        return None
-    if bits[idx] != 0 or bits[idx + 9] != 1:
-        return None
-    val = 0
-    for b in range(8):
-        if bits[idx + 1 + b]:
-            val |= (1 << b)
-    return val
-
-
-def decode_uart_packet(bits):
+def decode_uart_packet(bits, border_indices=None):
     n = len(bits)
-    limit = n - (PACKET_BYTES * 10) + 1
-    if limit <= 0:
+    max_limit = n - (PACKET_BYTES * 10) + 1
+    if max_limit <= 0:
         return None
+
+    # ヘッダ("FX"等)は必ずプリアンブル直後(先頭1500ビット以内)にあるため探索上限を制限して高速化
+    limit = min(max_limit, 1500)
+    border_set = set(border_indices) if border_indices else None
 
     for start_offset in range(limit):
         if bits[start_offset] != 0 or bits[start_offset + 1] != 0:
@@ -201,14 +228,19 @@ def decode_uart_packet(bits):
         dtype, max_blocks = magic_info
 
         packet = bytearray([b0, b1])
+        uncertain_bits = []
         pos = start_offset + 20
         ok = True
-        for _ in range(PACKET_BYTES - 2):
+        for byte_pos in range(2, PACKET_BYTES):
             val = read_uart_byte(bits, pos)
             if val is None:
                 ok = False
                 break
             packet.append(val)
+            if border_set is not None and byte_pos < PACKET_BYTES - 2:
+                for b_i in range(8):
+                    if (pos + 1 + b_i) in border_set:
+                        uncertain_bits.append((byte_pos, b_i))
             pos += 10
 
         if not ok:
@@ -222,7 +254,30 @@ def decode_uart_packet(bits):
             if 0 <= block_id < max_blocks:
                 return dtype, block_id, payload
 
+        # CRC不一致でも、境界ギリギリのビットが20個以内なら高速1bit反転で即救出
+        if 0 < len(uncertain_bits) <= 20:
+            for byte_idx, bit_idx in uncertain_bits:
+                packet[byte_idx] ^= (1 << bit_idx)
+                if calc_crc16(packet[:-2]) == expected_crc:
+                    block_id = (packet[2] << 8) | packet[3]
+                    payload = bytes(packet[4:-2])
+                    if 0 <= block_id < max_blocks:
+                        return dtype, block_id, payload
+                packet[byte_idx] ^= (1 << bit_idx)
+
     return None
+
+
+def read_uart_byte(bits, idx):
+    if idx + 10 > len(bits):
+        return None
+    if bits[idx] != 0 or bits[idx + 9] != 1:
+        return None
+    val = 0
+    for b in range(8):
+        if bits[idx + 1 + b]:
+            val |= (1 << b)
+    return val
 
 
 def try_fix_2bit_crc(packet: bytearray, uncertain_bits: list) -> bool:
@@ -296,6 +351,7 @@ def read_byte_at_time_ext(t0, alt_cross, n_c, spb, start_idx=0, check_fb=False, 
         next_t = ideal_next_t
 
     return val, next_t, sync_idx, uncertain_bits
+
 def decode_wav_blocks(samples, framerate, results, enable_retry=False):
     print("Analyzing zero-crossings...")
     crossings = extract_crossings(samples)
@@ -354,6 +410,29 @@ def decode_wav_blocks(samples, framerate, results, enable_retry=False):
         for chunk_idx, start_smp, end_smp in ng_chunks:
             print(f"  [NG] Chunk #{chunk_idx} (len={int(end_smp - start_smp)} samples) [Skipped retry: use -rt to retry]")
         return
+    
+    # NGチャンクに対し、高速なPLLパスのまま別のしきい値(40, 150)で即座に再試行
+    if ng_chunks:
+        still_ng = []
+        for chunk_idx, start_smp, end_smp in ng_chunks:
+            margin = int(framerate * 0.02)
+            sub_samples = samples[max(0, int(start_smp) - margin) : min(len(samples), int(end_smp) + margin)]
+            rescued_fast = False
+            for alt_th in (40, 150, 250):
+                alt_c = extract_crossings(sub_samples, threshold=alt_th)
+                decoded, new_spb = decode_chunk_pll(alt_c, known_spb)
+                if decoded is not None and decoded != "WARMUP":
+                    dtype, block_id, payload = decoded
+                    results[dtype][block_id] = payload
+                    if new_spb is not None:
+                        known_spb = new_spb
+                    print(f"  [OK-ALT] [{dtype}] Block {block_id:04d} (thresh={alt_th})")
+                    rescued_fast = True
+                    break
+            if not rescued_fast:
+                still_ng.append((chunk_idx, start_smp, end_smp))
+        ng_chunks = still_ng
+
 
     for chunk_idx, start_smp, end_smp in ng_chunks:
         print(f"  [Retry] Chunk #{chunk_idx} (len={int(end_smp - start_smp)} samples)")
@@ -383,7 +462,9 @@ def decode_wav_blocks(samples, framerate, results, enable_retry=False):
                 thresh_list = (40, 80, 150, 20, 300)
 
             for alt_thresh in thresh_list:
-                alt_cross = extract_crossings(sub_samples, threshold=alt_thresh)
+                #alt_cross = extract_crossings(sub_samples, threshold=alt_thresh)
+                # 2) decode_wav_blocks の救出ループ内（min_gap=1.1 も試すように変更）20261215 4x
+                alt_cross = extract_crossings(sub_samples, threshold=alt_thresh, min_gap=1.1)
                 n_c = len(alt_cross)
                 if n_c < 5000:
                     continue
@@ -456,6 +537,8 @@ def decode_wav_blocks(samples, framerate, results, enable_retry=False):
 
         if not rescued:
             print(f"  [NG] Chunk #{chunk_idx} (magic_hits={magic_found_count})")
+
+
 def load_block_cache(cache_path=CACHE_PATH):
     if os.path.exists(cache_path):
         try:
