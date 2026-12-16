@@ -1,4 +1,4 @@
-# PC-FX Multi Audio Dumper V2.1
+# PC-FX Multi Audio Dumper V2.2
 
 [English README](README_en.md)
 
