@@ -5,9 +5,13 @@ import struct
 import sys
 import wave
 from bisect import bisect_left
-import array  # ファイル先頭の import 群に追加してください
+import array  
+import gc  # 20261216 巨大なwavファイルを分割して処理するため
+import time
 
 # PC-FX Multi Audio Dumper V2.1 用のwavからbinデータへ変換するツール
+# 2026/12/16 ストリーミング処理（約20秒ごとのチャンク分割＋即時メモリ解放）、動作時間表示、リトライ動作表示
+#           コミットメッセージ例：Add streaming WAV decoding and processing time display
 # 2026/12/15 arrayを使用してメモリ節約、4xの変換精度向上
 # 2026/12/14 by にゃふ屋（にゃふ）：Nyaf-Ya (Nyaf)
 
@@ -52,39 +56,6 @@ def calc_crc16(data: bytes) -> int:
             else:
                 crc = (crc << 1) & 0xFFFF
     return crc
-
-def load_wav_channels(filepath: str):
-    """モノラル・ステレオ両対応：arrayモジュールで省メモリ・高速にチャンネル分割する"""
-    with wave.open(filepath, "rb") as wf:
-        n_channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        framerate = wf.getframerate()
-        n_frames = wf.getnframes()
-        raw_data = wf.readframes(n_frames)
-
-    if sampwidth == 2:
-        samples = array.array("h")
-        samples.frombytes(raw_data)
-        if sys.byteorder != "little":
-            samples.byteswap()
-    elif sampwidth == 1:
-        samples = array.array("h", ((b - 128) * 256 for b in raw_data))
-    else:
-        raise ValueError(f"Unsupported bit depth: {sampwidth * 8}bit")
-
-    # raw_data を即座に解放してメモリを節約
-    del raw_data
-
-    channels = []
-    for ch in range(n_channels):
-        ch_samples = samples[ch::n_channels]
-        step = max(1, len(ch_samples) // 10000)
-        energy = sum(abs(x) for x in ch_samples[::step])
-        if energy > 0:
-            label = f"CH{ch} ({'L' if ch == 0 else 'R'})" if n_channels > 1 else "MONO"
-            channels.append((label, ch_samples))
-
-    return channels, framerate
 
 
 #def extract_crossings(samples, threshold=80, min_gap=2.2):
@@ -138,9 +109,11 @@ def decode_chunk_pll(cross_positions, known_spb=None):
             spb_candidates.append(known_spb + step * 0.001)
 
     # 2) 初回チャンク、または known_spb で見つからなかった場合のみ全体長から探索
-    adj_list = [0]
-    for d in range(1, 35):
-        adj_list.extend([-d, d])
+    # 20261216 ステップ１じゃなくて0.5にすることで初期の時間軸ズレの対策
+    adj_list = [0.0]
+    for d in range(1, 70):
+        val = d * 0.5
+        adj_list.extend([-val, val])
     for adj in adj_list:
         spb_candidates.append(total_span / (10900.0 + adj))
 
@@ -352,191 +325,177 @@ def read_byte_at_time_ext(t0, alt_cross, n_c, spb, start_idx=0, check_fb=False, 
 
     return val, next_t, sync_idx, uncertain_bits
 
-def decode_wav_blocks(samples, framerate, results, enable_retry=False):
-    print("Analyzing zero-crossings...")
-    crossings = extract_crossings(samples)
-    if len(crossings) < 1000:
-        print("Error: No valid audio signal found.")
-        return
+def decode_single_chunk(cross_list, chunk_idx, ch_samples_slice, slice_offset, framerate, results, known_spb, enable_retry, auto_min_gap):
+    """1チャンク（1ブロック分のゼロクロス列）を即座にデコードし、(known_spb, dtype, block_id) を返す"""
+    decoded, new_spb = decode_chunk_pll(cross_list, known_spb)
+    if new_spb is not None:
+        known_spb = new_spb
 
-    silence_thresh = framerate * 0.015
-    chunks = []
-    current_chunk = [crossings[0]]
+    if decoded == "WARMUP":
+        print(f"  [INFO] Chunk #{chunk_idx}: Warm-up signal skipped")
+        return known_spb, "WARMUP", None
+    elif decoded is not None:
+        dtype, block_id, payload = decoded
+        results[dtype][block_id] = payload
+        print(f"  [OK] [{dtype}] Block {block_id:04d}")
+        return known_spb, dtype, block_id
 
-    for i in range(1, len(crossings)):
-        if crossings[i] - crossings[i - 1] > silence_thresh:
-            if len(current_chunk) > 500:
-                chunks.append(current_chunk)
-            current_chunk = [crossings[i]]
-        else:
-            current_chunk.append(crossings[i])
-    if len(current_chunk) > 500:
-        chunks.append(current_chunk)
+    # 通常PLLで失敗した場合、このチャンク部分だけ(約0.4秒)で高速ソフトPLLを試行
+    start_smp = cross_list[0] - slice_offset
+    end_smp = cross_list[-1] - slice_offset
+    margin = int(framerate * 0.15)
+    s_idx = max(0, int(start_smp) - margin)
+    e_idx = min(len(ch_samples_slice), int(end_smp) + margin)
+    sub_samples = ch_samples_slice[s_idx:e_idx]
 
-    print(f"Detected audio chunks: {len(chunks)}")
-    known_spb = None
-    ng_chunks = []
-    last_dtype = None
-    last_block_id = None
-    id_step = None
+    cand_spbs = []
+    if known_spb is not None:
+        cand_spbs.append(known_spb)
+    chunk_spb = (end_smp - start_smp) / 10900.0
+    if not cand_spbs or abs(chunk_spb - cand_spbs[0]) > 0.005:
+        cand_spbs.append(chunk_spb)
 
-    for chunk_idx, cross_list in enumerate(chunks):
-        if last_dtype is not None and last_block_id is not None and id_step is not None:
-            expected_next_id = last_block_id + id_step
-            if expected_next_id in results[last_dtype]:
-                print(f"  [SKIP] [{last_dtype}] Block {expected_next_id:04d} (Already cached)")
-                last_block_id = expected_next_id
-                continue
+    for fast_th in (40, 25):
+        sub_cross = extract_crossings(sub_samples, threshold=fast_th, min_gap=auto_min_gap)
+        n_c = len(sub_cross)
+        if n_c < 5000:
+            continue
 
-        decoded, known_spb = decode_chunk_pll(cross_list, known_spb)
-        if decoded == "WARMUP":
-            print(f"  [INFO] Chunk #{chunk_idx}: Warm-up signal skipped")
-        elif decoded is not None:
-            dtype, block_id, payload = decoded
-            results[dtype][block_id] = payload
-            if last_dtype == dtype and last_block_id is not None:
-                diff = block_id - last_block_id
-                if diff in (1, 2):
-                    id_step = diff
-            last_dtype = dtype
-            last_block_id = block_id
-            print(f"  [OK] [{dtype}] Block {block_id:04d}")
-        else:
-            ng_chunks.append((chunk_idx, cross_list[0], cross_list[-1]))
-            if last_block_id is not None and id_step is not None:
-                last_block_id += id_step
-
-    if not enable_retry:
-        for chunk_idx, start_smp, end_smp in ng_chunks:
-            print(f"  [NG] Chunk #{chunk_idx} (len={int(end_smp - start_smp)} samples) [Skipped retry: use -rt to retry]")
-        return
-    
-    # NGチャンクに対し、高速なPLLパスのまま別のしきい値(40, 150)で即座に再試行
-    if ng_chunks:
-        still_ng = []
-        for chunk_idx, start_smp, end_smp in ng_chunks:
-            margin = int(framerate * 0.02)
-            sub_samples = samples[max(0, int(start_smp) - margin) : min(len(samples), int(end_smp) + margin)]
-            rescued_fast = False
-            for alt_th in (40, 150, 250):
-                alt_c = extract_crossings(sub_samples, threshold=alt_th)
-                decoded, new_spb = decode_chunk_pll(alt_c, known_spb)
-                if decoded is not None and decoded != "WARMUP":
-                    dtype, block_id, payload = decoded
-                    results[dtype][block_id] = payload
-                    if new_spb is not None:
-                        known_spb = new_spb
-                    print(f"  [OK-ALT] [{dtype}] Block {block_id:04d} (thresh={alt_th})")
-                    rescued_fast = True
-                    break
-            if not rescued_fast:
-                still_ng.append((chunk_idx, start_smp, end_smp))
-        ng_chunks = still_ng
-
-
-    for chunk_idx, start_smp, end_smp in ng_chunks:
-        print(f"  [Retry] Chunk #{chunk_idx} (len={int(end_smp - start_smp)} samples)")
-        rescued = False
-        margin = int(framerate * 0.15)
-        s_idx = max(0, int(start_smp) - margin)
-        e_idx = min(len(samples), int(end_smp) + margin)
-        raw_sub = samples[s_idx:e_idx]
-
-        diff1_sub = [raw_sub[i] - raw_sub[i - 1] for i in range(1, len(raw_sub))]
-        diff2_sub = [raw_sub[i] - raw_sub[i - 2] for i in range(2, len(raw_sub))]
-        wave_variants = [("raw", raw_sub), ("diff1", diff1_sub), ("diff2", diff2_sub)]
-
-        base_spbs = []
-        if known_spb is not None:
-            base_spbs.append(known_spb)
-        base_spbs.append((end_smp - start_smp) / 10900.0)
-
-        magic_found_count = 0
-
-        for w_name, sub_samples in wave_variants:
-            if w_name == "raw":
-                thresh_list = (40, 80, 150, 300, 20, 500, 1000)
-            elif w_name == "diff1":
-                thresh_list = (20, 40, 80, 10, 150)
-            else:
-                thresh_list = (40, 80, 150, 20, 300)
-
-            for alt_thresh in thresh_list:
-                #alt_cross = extract_crossings(sub_samples, threshold=alt_thresh)
-                # 2) decode_wav_blocks の救出ループ内（min_gap=1.1 も試すように変更）20261215 4x
-                alt_cross = extract_crossings(sub_samples, threshold=alt_thresh, min_gap=1.1)
-                n_c = len(alt_cross)
-                if n_c < 5000:
+        search_hi = max(1, n_c - 5000)
+        for spb_val in cand_spbs:
+            for start_c in range(search_hi):
+                t_cur = sub_cross[start_c]
+                b0, t_next, idx_next, _ = read_byte_at_time_ext(
+                    t_cur, sub_cross, n_c, spb_val, start_idx=start_c, check_fb=True, mode="period"
+                )
+                if b0 is None:
                     continue
 
-                for mode in ("period", "count"):
-                    min_cnt_list = (7,) if mode == "period" else (7, 6, 5)
-                    for min_cnt in min_cnt_list:
-                        for b_spb in base_spbs:
-                            for spb_adj in (0.0, -0.02, 0.02, -0.04, 0.04, -0.08, 0.08):
-                                spb = b_spb + spb_adj
+                b1, t_next, idx_next, _ = read_byte_at_time_ext(
+                    t_next, sub_cross, n_c, spb_val, start_idx=idx_next, mode="period"
+                )
+                if (b0, b1) not in VALID_MAGICS:
+                    continue
 
-                                max_start_c = max(1, n_c - 5000)
-                                for start_c in range(max_start_c):
-                                    t_cur = alt_cross[start_c]
-                                    b0, t_next, idx_next, _ = read_byte_at_time_ext(
-                                        t_cur, alt_cross, n_c, spb, start_idx=start_c, check_fb=True, mode=mode, min_cnt=min_cnt
-                                    )
-                                    if b0 is None:
-                                        continue
+                pkt = bytearray([b0, b1])
+                uncertain = []
+                ok = True
+                for byte_pos in range(2, PACKET_BYTES):
+                    bv, t_next, idx_next, u_bits = read_byte_at_time_ext(
+                        t_next, sub_cross, n_c, spb_val, start_idx=idx_next, mode="period"
+                    )
+                    if bv is None:
+                        ok = False
+                        break
+                    pkt.append(bv)
+                    for b_pos in u_bits:
+                        uncertain.append((byte_pos, b_pos))
 
-                                    b1, t_next, idx_next, _ = read_byte_at_time_ext(
+                if ok:
+                    exp_crc = (pkt[-2] << 8) | pkt[-1]
+                    crc_ok = (exp_crc == calc_crc16(pkt[:-2]))
+                    if not crc_ok and 0 < len(uncertain) <= 40:
+                        crc_ok = try_fix_2bit_crc(pkt, uncertain)
+
+                    if crc_ok:
+                        block_id = (pkt[2] << 8) | pkt[3]
+                        dtype, max_blocks = VALID_MAGICS[(b0, b1)]
+                        if 0 <= block_id < max_blocks:
+                            results[dtype][block_id] = bytes(pkt[4:-2])
+                            print(f"  [OK-PLL] [{dtype}] Block {block_id:04d} (thresh={fast_th})")
+                            return known_spb, dtype, block_id
+    if not enable_retry:
+        print(f"  [NG] Chunk #{chunk_idx} (len={int(end_smp - start_smp)} samples) [Skipped retry: use -rt to retry]")
+        return known_spb, None, None
+
+    # -rt 指定時：フル救出処理（進捗を1行上書きでリアルタイム表示）
+    print(f"  [Retry] Chunk #{chunk_idx} (len={int(end_smp - start_smp)} samples)")
+    for alt_th in (40, 150):
+        print(f"\r    Trying: PLL fallback (thresh={alt_th})...          ", end="", flush=True)
+        alt_c = extract_crossings(sub_samples, threshold=alt_th, min_gap=auto_min_gap)
+        decoded_alt, new_spb_alt = decode_chunk_pll(alt_c, known_spb)
+        if decoded_alt is not None and decoded_alt != "WARMUP":
+            print("\r" + " " * 60 + "\r", end="", flush=True)
+            dtype, block_id, payload = decoded_alt
+            results[dtype][block_id] = payload
+            print(f"  [OK-ALT] [{dtype}] Block {block_id:04d} (thresh={alt_th})")
+            return (new_spb_alt if new_spb_alt is not None else known_spb), dtype, block_id
+
+    diff1_sub = [sub_samples[i] - sub_samples[i - 1] for i in range(1, len(sub_samples))]
+    diff2_sub = [sub_samples[i] - sub_samples[i - 2] for i in range(2, len(sub_samples))]
+    wave_variants = [("raw", sub_samples), ("diff1", diff1_sub), ("diff2", diff2_sub)]
+    magic_found_count = 0
+
+    for w_name, w_samples in wave_variants:
+        thresh_list = (40, 80, 150, 300, 20, 500, 1000) if w_name == "raw" else (20, 40, 80, 10, 150)
+        for alt_thresh in thresh_list:
+            alt_cross = extract_crossings(w_samples, threshold=alt_thresh, min_gap=1.1)
+            n_c = len(alt_cross)
+            if n_c < 5000:
+                continue
+
+            for mode in ("period", "count"):
+                print(
+                    f"\r    Trying: wave={w_name:<5}, thresh={alt_thresh:<4}, mode={mode:<6} (hits={magic_found_count})...",
+                    end="",
+                    flush=True,
+                )
+                min_cnt_list = (7,) if mode == "period" else (7, 6, 5)
+                for min_cnt in min_cnt_list:
+                    for b_spb in cand_spbs:
+                        for spb_adj in (0.0, -0.02, 0.02, -0.04, 0.04, -0.08, 0.08):
+                            spb = b_spb + spb_adj
+                            max_start_c = max(1, n_c - 5000)
+                            for start_c in range(max_start_c):
+                                t_cur = alt_cross[start_c]
+                                b0, t_next, idx_next, _ = read_byte_at_time_ext(
+                                    t_cur, alt_cross, n_c, spb, start_idx=start_c, check_fb=True, mode=mode, min_cnt=min_cnt
+                                )
+                                if b0 is None:
+                                    continue
+
+                                b1, t_next, idx_next, _ = read_byte_at_time_ext(
+                                    t_next, alt_cross, n_c, spb, start_idx=idx_next, mode=mode, min_cnt=min_cnt
+                                )
+                                if (b0, b1) not in VALID_MAGICS:
+                                    continue
+
+                                magic_found_count += 1
+                                pkt = bytearray([b0, b1])
+                                uncertain = []
+                                ok = True
+                                for byte_pos in range(2, PACKET_BYTES):
+                                    bv, t_next, idx_next, u_bits = read_byte_at_time_ext(
                                         t_next, alt_cross, n_c, spb, start_idx=idx_next, mode=mode, min_cnt=min_cnt
                                     )
-                                    if (b0, b1) not in VALID_MAGICS:
-                                        continue
+                                    if bv is None:
+                                        ok = False
+                                        break
+                                    pkt.append(bv)
+                                    for b_pos in u_bits:
+                                        uncertain.append((byte_pos, b_pos))
 
-                                    magic_found_count += 1
-                                    pkt = bytearray([b0, b1])
-                                    uncertain = []
-                                    ok = True
-                                    for byte_pos in range(2, PACKET_BYTES):
-                                        bv, t_next, idx_next, u_bits = read_byte_at_time_ext(
-                                            t_next, alt_cross, n_c, spb, start_idx=idx_next, mode=mode, min_cnt=min_cnt
-                                        )
-                                        if bv is None:
-                                            ok = False
-                                            break
-                                        pkt.append(bv)
-                                        for b_pos in u_bits:
-                                            uncertain.append((byte_pos, b_pos))
-
-                                    if ok:
-                                        exp_crc = (pkt[-2] << 8) | pkt[-1]
-                                        crc_ok = (exp_crc == calc_crc16(pkt[:-2]))
-                                        if not crc_ok and 0 < len(uncertain) <= 80:
-                                            crc_ok = try_fix_2bit_crc(pkt, uncertain)
-                                            if crc_ok:
-                                                print("    -> Bit error corrected!")
-
+                                if ok:
+                                    exp_crc = (pkt[-2] << 8) | pkt[-1]
+                                    crc_ok = (exp_crc == calc_crc16(pkt[:-2]))
+                                    if not crc_ok and 0 < len(uncertain) <= 80:
+                                        crc_ok = try_fix_2bit_crc(pkt, uncertain)
                                         if crc_ok:
-                                            block_id = (pkt[2] << 8) | pkt[3]
-                                            dtype, max_blocks = VALID_MAGICS[(b0, b1)]
-                                            if 0 <= block_id < max_blocks:
-                                                results[dtype][block_id] = bytes(pkt[4:-2])
-                                                print(f"  [OK-SYNC] [{dtype}] Block {block_id:04d} (wave={w_name}, thresh={alt_thresh}, mode={mode}, min_cnt={min_cnt})")
-                                                rescued = True
-                                                break
-                                if rescued:
-                                    break
-                            if rescued:
-                                break
-                        if rescued:
-                            break
-                    if rescued:
-                        break
-                if rescued:
-                    break
-            if rescued:
-                break
+                                            print("\r" + " " * 72 + "\r    -> Bit error corrected!", end="\n", flush=True)
 
-        if not rescued:
-            print(f"  [NG] Chunk #{chunk_idx} (magic_hits={magic_found_count})")
+                                    if crc_ok:
+                                        print("\r" + " " * 72 + "\r", end="", flush=True)
+                                        block_id = (pkt[2] << 8) | pkt[3]
+                                        dtype, max_blocks = VALID_MAGICS[(b0, b1)]
+                                        if 0 <= block_id < max_blocks:
+                                            results[dtype][block_id] = bytes(pkt[4:-2])
+                                            print(f"  [OK-SYNC] [{dtype}] Block {block_id:04d} (wave={w_name}, thresh={alt_thresh}, mode={mode}, min_cnt={min_cnt})")
+                                            return known_spb, dtype, block_id
+
+    print("\r" + " " * 72 + "\r", end="", flush=True)
+    print(f"  [NG] Chunk #{chunk_idx} (magic_hits={magic_found_count})")
+    return known_spb, None, None
+
 
 
 def load_block_cache(cache_path=CACHE_PATH):
@@ -636,6 +595,137 @@ def save_all_results(results, out_dir="output_dumps"):
             missing = [b for b in range(EXT_BMP_BLOCKS) if b not in ext_blocks]
             print(f"  ==> Incomplete ({len(ext_blocks)}/{EXT_BMP_BLOCKS}): {missing[:15]}")
 
+def process_wav_streaming(filepath: str, results, enable_retry=False):
+    """3億サンプル超の巨大WAVでも数MBのメモリしか使わないストリーミング復調処理"""
+    with wave.open(filepath, "rb") as wf:
+        n_channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        framerate = wf.getframerate()
+        n_frames = wf.getnframes()
+
+    if sampwidth not in (1, 2):
+        raise ValueError(f"Unsupported bit depth: {sampwidth * 8}bit")
+
+    print(f"Sample rate: {framerate} Hz, Channels: {n_channels}, Total frames: {n_frames}")
+    silence_thresh = framerate * 0.015
+    auto_min_gap = max(1.3, framerate / 34000.0)
+    read_block_frames = framerate * 20  # 約20秒分ずつ小分けに読み込む
+
+    shared_spb = None
+
+    for ch in range(n_channels):
+        ch_label = f"CH{ch} ({'L' if ch == 0 else 'R'})" if n_channels > 1 else "MONO"
+        print(f"\n>>> Decoding {ch_label} (Streaming mode) <<<")
+
+        known_spb = shared_spb
+        chunk_idx = 0
+        last_dtype = None
+        last_block_id = None
+        id_step = None
+        carry_samples = array.array("h")
+        carry_start_frame = 0
+        current_frame = 0
+        active_detected = False
+
+        with wave.open(filepath, "rb") as wf:
+            while current_frame < n_frames:
+                frames_to_read = min(read_block_frames, n_frames - current_frame)
+                raw_data = wf.readframes(frames_to_read)
+
+                if sampwidth == 2:
+                    blk = array.array("h")
+                    blk.frombytes(raw_data)
+                    if sys.byteorder != "little":
+                        blk.byteswap()
+                else:
+                    blk = array.array("h", ((b - 128) * 256 for b in raw_data))
+
+                del raw_data
+                ch_blk = blk[ch::n_channels] if n_channels > 1 else blk
+                del blk
+
+                if not active_detected:
+                    step = max(1, len(ch_blk) // 1000)
+                    if sum(abs(x) for x in ch_blk[::step]) > 0:
+                        active_detected = True
+
+                carry_samples.extend(ch_blk)
+                del ch_blk
+                current_frame += frames_to_read
+                is_eof = (current_frame >= n_frames)
+
+                if not active_detected:
+                    carry_samples = array.array("h")
+                    carry_start_frame = current_frame
+                    continue
+
+                crossings = extract_crossings(carry_samples, threshold=45, min_gap=auto_min_gap)
+                if not crossings:
+                    if len(carry_samples) > framerate * 5:
+                        keep = int(framerate * 0.5)
+                        drop = len(carry_samples) - keep
+                        carry_samples = carry_samples[drop:]
+                        carry_start_frame += drop
+                    continue
+
+                completed_chunks = []
+                cur_chunk = [crossings[0]]
+                for i in range(1, len(crossings)):
+                    if crossings[i] - crossings[i - 1] > silence_thresh:
+                        if len(cur_chunk) > 500:
+                            completed_chunks.append(cur_chunk)
+                        cur_chunk = [crossings[i]]
+                    else:
+                        cur_chunk.append(crossings[i])
+
+                if is_eof and len(cur_chunk) > 500:
+                    completed_chunks.append(cur_chunk)
+                    cur_chunk = []
+
+                for c_list in completed_chunks:
+                    # キャッシュ済みブロックのスキップ判定
+                    if last_dtype is not None and last_block_id is not None and id_step is not None:
+                        expected_next_id = last_block_id + id_step
+                        if expected_next_id in results[last_dtype]:
+                            print(f"  [SKIP] [{last_dtype}] Block {expected_next_id:04d} (Already cached)")
+                            last_block_id = expected_next_id
+                            chunk_idx += 1
+                            continue
+
+                    abs_c_list = [x + carry_start_frame for x in c_list]
+                    known_spb, dec_dtype, dec_id = decode_single_chunk(
+                        abs_c_list, chunk_idx, carry_samples, carry_start_frame,
+                        framerate, results, known_spb, enable_retry, auto_min_gap
+                    )
+
+                    if dec_dtype == "WARMUP":
+                        pass
+                    elif dec_id is not None:
+                        if last_dtype == dec_dtype and last_block_id is not None:
+                            diff = dec_id - last_block_id
+                            if diff in (1, 2):
+                                id_step = diff
+                        last_dtype = dec_dtype
+                        last_block_id = dec_id
+                    else:
+                        if last_block_id is not None and id_step is not None:
+                            last_block_id += id_step
+
+                    chunk_idx += 1
+
+                if completed_chunks:
+                    last_done_pos = completed_chunks[-1][-1]
+                    cut_idx = max(0, int(last_done_pos) + int(framerate * 0.005))
+                    if cut_idx > 0:
+                        carry_samples = carry_samples[cut_idx:]
+                        carry_start_frame += cut_idx
+
+                del crossings
+                gc.collect()
+
+        if known_spb is not None:
+            shared_spb = known_spb
+        save_block_cache(results)
 
 def main():
     enable_retry = False
@@ -651,6 +741,8 @@ def main():
         print("Usage: python decode_pcfx.py [-rt] <wav_file1> [wav_file2 ...]")
         sys.exit(1)
 
+    start_time = time.perf_counter()
+
     if enable_retry:
         print("[Option] Deep retry mode (-rt) ENABLED")
 
@@ -658,16 +750,16 @@ def main():
 
     for wav_path in wav_files:
         print(f"\n--- Loading: {wav_path} ---")
-        channels, framerate = load_wav_channels(wav_path)
-        print(f"Sample rate: {framerate} Hz, Active channels: {len(channels)}")
-
-        for ch_name, ch_samples in channels:
-            print(f"\n>>> Decoding {ch_name} (Samples: {len(ch_samples)}) <<<")
-            decode_wav_blocks(ch_samples, framerate, results, enable_retry=enable_retry)
-            save_block_cache(results)
+        process_wav_streaming(wav_path, results, enable_retry=enable_retry)
 
     save_all_results(results)
 
+    elapsed = time.perf_counter() - start_time
+    mins, secs = divmod(elapsed, 60)
+    if mins >= 1:
+        print(f"\n[Done] Total processing time: {int(mins)}m {secs:.2f}s ({elapsed:.2f}s)")
+    else:
+        print(f"\n[Done] Total processing time: {elapsed:.2f}s")
 
 if __name__ == "__main__":
     main()
