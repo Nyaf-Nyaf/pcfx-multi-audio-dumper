@@ -7,6 +7,14 @@
 #include <eris/pad.h>
 #include <eris/low/soundbox.h>
 
+/* PC-FX Multi Audio Dumper */
+/* 2026/12/14 V2.1 リリースバージョン */
+/* 2026/12/16 V2.2 SRAM読み込み修正、ウォームアップ時間変更 */
+/*  コミットメッセージ：Fix backup RAM even-address offset and extend warm-up signal */
+/* - Remove +1 odd-address offset in read_backup_block() for INT SRAM and EXT BMP */
+/* - Adjust warm-up duration to remain consistent across all speed modes */
+
+
 /* パッドボタン定数（liberis fxpadサンプルのビット配置に準拠） */
 #define JOY_I            (1 << 0)
 #define JOY_II           (1 << 1)
@@ -214,8 +222,12 @@ static void send_stereo_byte(u8 data_l, u8 data_r, int has_r, int is_mono) {
     send_stereo_bit(1, 1, has_r, is_mono);
 }
 
+/* ウォームアップをカウントではなく速度を変えても一定時間的になるよう変更 20261216 */
 static void send_warmup_signal(int is_mono) {
-    for (int i = 0; i < 120; i++) {
+    int warmup_bytes = 24000 / current_slot_wait;
+    if (warmup_bytes < 100) warmup_bytes = 100;
+
+    for (int i = 0; i < warmup_bytes; i++) {
         send_stereo_byte(0x55, 0x55, 1, is_mono);
     }
 
@@ -224,8 +236,7 @@ static void send_warmup_signal(int is_mono) {
     eris_low_psg_set_channel(1);
     eris_low_psg_waveform_data(0x10);
 
-    int gap_wait = current_slot_wait * 1500;
-    for (volatile int w = 0; w < gap_wait; w++);
+    for (volatile int w = 0; w < 180000; w++);
 }
 
 static u16 calc_crc16(const u8 *data, int len) {
@@ -251,7 +262,9 @@ static void read_backup_block(int is_ext, u16 block_id, u8 *dst_buf) {
     );
 
     u32 base = is_ext ? EXT_BMP_BASE : INT_SRAM_BASE;
-    const volatile u8 *sram_ptr = (const volatile u8 *)(base + 1 + ((u32)block_id * BLOCK_SIZE * 2));
+    // 20261215 変更const volatile u8 *sram_ptr = (const volatile u8 *)(base + 1 + ((u32)block_id * BLOCK_SIZE * 2));
+    /* "+ 1" を削除して偶数アドレス（base + 0, +2, +4...）を読む、SRAMの読み込みアドレス修正 */
+    const volatile u8 *sram_ptr = (const volatile u8 *)(base + ((u32)block_id * BLOCK_SIZE * 2));
 
     for (int i = 0; i < BLOCK_SIZE; i++) {
         dst_buf[i] = sram_ptr[i * 2];
@@ -352,7 +365,7 @@ int main(int argc, char *argv[]) {
     init_sound_stereo();
     eris_pad_init(0);
 
-    print_at(1, 1,  "PC-FX MULTI AUDIO DUMPER V2.1");
+    print_at(1, 1,  "PC-FX MULTI AUDIO DUMPER V2.2");
     print_at(1, 3,  "U/D   : SELECT ITEM");
     print_at(1, 4,  "L/R   : CHANGE VALUE");
     print_at(1, 5,  "I/RUN : START TRANSMIT");
