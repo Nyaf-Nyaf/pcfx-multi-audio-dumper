@@ -1,7 +1,7 @@
 import hashlib
 import os
 import pickle
-import struct
+# import struct
 import sys
 import wave
 from bisect import bisect_left
@@ -9,7 +9,8 @@ import array
 import gc  # 20261216 巨大なwavファイルを分割して処理するため
 import time
 
-# PC-FX Multi Audio Dumper V2.1 用のwavからbinデータへ変換するツール
+# PC-FX Multi Audio Dumper V2.2 用のwavからbinデータへ変換するツール
+# 2026/12/17 ウォームアップのスキップ処理を修正、2x,4xでウォームアップ時間が長くなった処理に対応
 # 2026/12/16 ストリーミング処理（約20秒ごとのチャンク分割＋即時メモリ解放）、動作時間表示、リトライ動作表示
 #           コミットメッセージ例：Add streaming WAV decoding and processing time display
 # 2026/12/15 arrayを使用してメモリ節約、4xの変換精度向上
@@ -95,7 +96,7 @@ def extract_crossings(samples, threshold=80, min_gap=1.3):
 
 def decode_chunk_pll(cross_positions, known_spb=None):
     n_cross = len(cross_positions)
-    if n_cross < 12000:
+    if n_cross < 42000:
         return "WARMUP", known_spb
 
     first_pos = cross_positions[0]
