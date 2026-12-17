@@ -1,4 +1,4 @@
-# PC-FX Multi Audio Dumper V2.2
+# PC-FX Multi Audio Dumper
 
 [日本語版 README](README.md)
 
@@ -13,9 +13,9 @@
 
 ### Key Features
 * **Stereo / Mono Output Toggle**: Choose between `STEREO (L/R 2CH)`—which assigns two separate blocks to PSG Ch0 (Left) and Ch1 (Right) simultaneously for 2x throughput—and `MONO (SAME L+R)`, which outputs the exact same signal in-phase on both channels.
-* **3-Step Transfer Speed Selection**: Switch between `1X (600bps)`, `2X (1200bps)`, and `4X (2400bps)` (effective throughput in Stereo parallel mode: **1,200 / 2,400 / 4,800 bps**).
-* **Intuitive Cursor UI & Custom Block Range**: Navigate options with `UP/DOWN` and adjust values with `LEFT/RIGHT`. If specific blocks fail to decode, use `CUSTOM RANGE` to specify exact start and end block numbers and retransmit only the missing blocks.
-* **Auto-Caching, Merging & SHA-1 Verification (Python Decoder)**: Successfully decoded blocks are automatically cached in `output_dumps/block_cache.pkl` and skipped on subsequent runs. Once all 10 BIOS parts are complete, they are automatically merged into `pcfx_bios.rom` and verified against known SHA-1 hashes (`PC-FX BIOS v1.00` / `v1.01`).
+* **3-Step Transfer Speed Selection**: Switch between `1X (600bps)`, `2X (1200bps)`, and `4X (2400bps)` *(for practical dumping, **`2X` Stereo mode is strongly recommended**)*.
+* **Intuitive Cursor UI & Custom Block Range**: Navigate options with `UP/DOWN` and adjust values with `LEFT/RIGHT`. If specific blocks are missing, use `CUSTOM RANGE` to specify exact start and end block numbers and retransmit only the missing blocks.
+* **Streaming Demodulation, Auto-Caching & SHA-1 Verification**: Designed with low memory usage so even large continuous stereo recordings (such as a full 35-minute 1MB BIOS capture) decode smoothly. Once all 10 BIOS parts are complete, they are automatically merged into `pcfx_bios.rom` and verified against known SHA-1 hashes (`PC-FX BIOS v1.00` / `v1.01`).
 * **AI-Assisted Development**: AI (LLM) was used in the design and implementation of this software (`main.c` and `decode_pcfx.py`).
 
 ### File Structure
@@ -44,7 +44,7 @@
 * Stereo RCA audio cable (PC-FX rear L/R audio out ⇔ PC Line-In or USB audio interface)
   * *A well-shielded stereo cable is recommended to prevent crosstalk and audio dropouts.*
 * Audio recording software on PC (e.g., Audacity)
-  * **Recommended Recording Format**: **Stereo (2ch) / 48,000 Hz / 16-bit WAV** *(or **96,000 Hz** when using `4X` mode)*
+  * **Recommended Recording Format**: **Stereo (2ch) / 48,000 Hz / 16-bit WAV** *(or **96,000 Hz** when testing `4X` mode)*
 
 ### Controller Mapping
 
@@ -62,7 +62,7 @@
    * `RANGE`: BIOS part (`PART 00` – `09`) or manual block range (`CUSTOM RANGE`)
    * `START` / `END`: Start and end block numbers when `CUSTOM RANGE` is selected
    * `OUTPUT`: `STEREO(L/R 2CH)` (recommended, 2x speed) or `MONO(SAME L+R)`
-   * `SPEED`: `1X(600bps)` / `2X(1200bps)` / `4X(2400bps)`
+   * `SPEED`: `1X(600bps)` / `2X(1200bps)` (**Recommended**) / `4X(2400bps)` *(Experimental / Test only)*
 3. Start **Stereo recording** in your PC recording software and wait 1–2 seconds of silence.
 4. Press **`I` or `RUN`** on the PC-FX to start transmission (a brief warm-up signal plays first, followed by the data blocks).
 5. Once the screen displays `STATUS : COMPLETE!`, wait 1–2 seconds, stop recording, and save the audio as a **WAV** file.
@@ -74,25 +74,25 @@
 
 ## 3. Decoding on the PC (WAV → Binary)
 
-Requires **Python 3.8 or higher** (uses only standard libraries; no external dependencies).
+Requires **Python 3.8 or higher** (uses only standard libraries; no external packages required).
 
-### Basic Decode Command
-Run `decode_pcfx.py` from your terminal or command prompt with one or more WAV files:
+### Recommended Decode Command (With Deep Retry `-rt`)
+Using **`2X` Stereo recordings together with the `-rt` option is the most recommended method**. In addition to standard demodulation, `-rt` automatically applies multi-threshold retries, differential filtering, wave-period analysis, and up to 2-bit error correction for maximum recovery accuracy.
 
 ```bash
-python pc_decoder/decode_pcfx.py recording_part00.wav
+python pc_decoder/decode_pcfx.py -rt recording_part00.wav
 ```
 
 Processing multiple WAV files at once:
 ```bash
-python pc_decoder/decode_pcfx.py part00.wav part01.wav part02.wav
+python pc_decoder/decode_pcfx.py -rt part00.wav part01.wav part02.wav
 ```
 
-### Deep Retry Mode (`-rt` Option)
-If any chunks fail (`[NG]`) during normal decoding, pass the `-rt` flag to enable deep recovery using differential filters, wave-period analysis, and up to 2-bit error correction:
+### Fast Mode (Without `-rt`)
+If you want to run a quick check without deep retries, omit `-rt`. *(You can re-run the same file with `-rt` afterward; already decoded blocks will be `[SKIP]`ped via cache, and only failed blocks will be retried.)*
 
 ```bash
-python pc_decoder/decode_pcfx.py -rt recording_part00.wav
+python pc_decoder/decode_pcfx.py recording_part00.wav
 ```
 
 ### Output Files (in `output_dumps/` inside your working directory)
@@ -103,10 +103,8 @@ python pc_decoder/decode_pcfx.py -rt recording_part00.wav
 * **INT SRAM (32KB)**: `internal_sram.bin` (32,768 bytes)
 * **EXT BMP (128KB)**: `external_bmp.bin` (131,072 bytes)
 
-### Recovering Missing Blocks & Resetting Cache
-* **Filling in Missing Blocks**: If any blocks are missing, set `RANGE` to `CUSTOM RANGE` on the PC-FX, transmit only the block numbers listed under `Missing: [...]`, and run `decode_pcfx.py` on the new recording. Previously decoded blocks are skipped automatically via cache.
-* **Resetting the Cache**: When dumping a different console or new save data, delete **`output_dumps/block_cache.pkl`** (or the entire `output_dumps` folder) beforehand to avoid mixing data from different dumps.
-
+### Resetting the Cache
+* When dumping a different console or new save data, delete **`output_dumps/block_cache.pkl`** (or the entire `output_dumps` folder) beforehand to avoid mixing data from different dumps.
 ---
 
 ## 4. Burning to CD-R (and Building from `main.c`)
@@ -126,7 +124,7 @@ python pc_decoder/decode_pcfx.py -rt recording_part00.wav
 ```bash
 cd pcfx_src
 make clean
-make cd
+make
 ```
 
 Upon successful compilation, a bootable **`pcfx_dumper.cue`** and **`pcfx_dumper.bin`** (along with track data files) will be generated.
@@ -135,46 +133,54 @@ Upon successful compilation, a bootable **`pcfx_dumper.cue`** and **`pcfx_dumper
 1. Insert a blank CD-R into your PC drive and open your burning software (e.g., ImgBurn).
 2. Select **"Write image file to disc"** and load the generated **`pcfx_dumper.cue`** file.
 3. Set the write speed to the **lowest speed supported by your drive** (e.g., **8x – 16x**) for reliable reading on real PC-FX hardware.
-
 ---
 
 ## 5. Practical Tips & Troubleshooting
 
 Best practices learned from real-hardware testing to maximize dump reliability.
 
-### Recommended Workflow (Dumping the Full 1MB BIOS)
+### Recommended Workflow (Dumping the Full 1MB System Data)
 
 1. **[Pre-Flight Check] Test with a small range (2–4 blocks) first**
    * Before recording an entire part (103 blocks), set `RANGE` to **`CUSTOM RANGE`** on the PC-FX and transmit just `START : 0000` to `END : 0003` (4 blocks, ~10 seconds).
-   * Run `python pc_decoder/decode_pcfx.py test.wav` and confirm that **all 4 blocks return `[OK]`**. This quickly verifies your input volume, stereo channel separation, and whether your setup handles `2X` or `4X` speed cleanly.
-2. **Main Capture: Record parts sequentially using `STEREO` + `2X (1200bps)`**
-   * Once the test succeeds, switch `RANGE` back to `PART 00` – `09` and capture each part *(at `2X` Stereo, each part takes ~3.5 minutes)*.
-3. **Use `-rt` (Deep Retry) if a few blocks fail (`[NG]`)**
-   * Run `python pc_decoder/decode_pcfx.py -rt recording.wav` to apply differential filtering and up to 2-bit error correction without re-recording.
-4. **Retransmit any remaining missing blocks individually**
-   * If specific blocks are still listed under `Missing: [...]`, use `CUSTOM RANGE` with **`MONO(SAME L+R)`** *(and `1X` speed if needed)* to re-capture only those exact block numbers.
+   * Run `python pc_decoder/decode_pcfx.py -rt test.wav` and confirm that **all 4 blocks return `[OK]`** (or recover cleanly). This quickly verifies your input volume, stereo channel separation, and settings.
+2. **Main Capture: Use `STEREO` + `2X (1200bps)` with the `-rt` option**
+   * Once the test succeeds, switch `RANGE` back to `PART 00` – `09` and capture each part sequentially.
+   * Decoding **`2X` Stereo recordings with `-rt` (`python pc_decoder/decode_pcfx.py -rt recording.wav`) is the most recommended method**, offering high speed and excellent accuracy (~3.5 minutes per part).
+3. **Pinpoint Recovery When a Few Blocks Are Missing**
+   * If the log reports a few missing blocks like this, you do not need to re-record the entire part:
+     ```text
+     ==> Part 00 incomplete (101/103)
+         Missing: [25, 27]
+     ```
+   * **Recovery Steps**:
+     1. Set `RANGE` to **`CUSTOM RANGE`** on the PC-FX.
+     2. Set `START` to the first missing block number (e.g., `0025`) and `END` to the last missing block number (e.g., `0027`). *(For a single missing block, set `START` and `END` to the same number.)*
+     3. Optionally switch `OUTPUT` to **`MONO(SAME L+R)`** *(or `SPEED` to `1X`)* to eliminate crosstalk and noise completely.
+     4. Record just that short range (~10 seconds) and run `python pc_decoder/decode_pcfx.py -rt patch.wav`.
+     5. Previously decoded blocks are automatically `[SKIP]`ped via `output_dumps/block_cache.pkl`, and **only the missing blocks are filled in** to complete the file.
 
 ### Common Issues & Advanced Tips
 
-* **Dumping the entire 1MB BIOS in a single continuous pass**
-  * While the BIOS is split into `PART 00` – `09` by default for convenience, you can dump all 1,024 blocks in one uninterrupted recording by setting `RANGE` to **`CUSTOM RANGE`** with **`START : 0000`** and **`END : 1023`** *(takes ~35 minutes at `2X` Stereo speed)*.
+* **About `4X (2400bps)` Mode (Experimental / Test Only)**
+  * Because `4X` mode uses higher carrier frequencies, it is more sensitive to cable quality, sound card noise, and bandwidth limits, resulting in more `[NG]` errors.
+  * Therefore, **`4X` is provided for testing and experimental use**. If you test `4X`, record at **`96,000 Hz`** with `-rt` enabled, and recover any remaining missing blocks using the Pinpoint Recovery steps above. For reliable everyday dumping, use **`2X` Stereo**.
+* **Dumping all 1,024 blocks in a single continuous pass**
+  * While split into `PART 00` – `09` by default, you can dump all 1,024 blocks in one uninterrupted recording by setting `RANGE` to **`CUSTOM RANGE`** with **`START : 0000`** and **`END : 1023`** *(takes ~35 minutes at `2X` Stereo speed)*.
 * **Many blocks fail (`[NG]`) or lose sync mid-transfer**
-  * **Cable quality / crosstalk**: Poorly shielded cables can cause L/R channel bleed or signal degradation. Try a better-shielded stereo cable, or switch `OUTPUT` to `MONO(SAME L+R)`.
+  * **Cable quality / crosstalk**: Poorly shielded cables can cause L/R channel bleed. Try a better-shielded stereo cable, or switch `OUTPUT` to `MONO(SAME L+R)`.
   * **PC audio dropouts**: Heavy background tasks during recording can drop samples. Close unnecessary apps while capturing.
 * **Clipped waveforms (flat tops/bottoms)**
   * Disable any microphone boost and lower your line-in gain so peak levels stay around **60%–80%**.
-* **Errors in `4X (2400bps)` mode**
-  * Because `4X` uses higher carrier frequencies (~9.6 kHz), recording at **`96,000 Hz`** doubles time-axis resolution and improves stability.
-
 ---
 
 ## Disclaimer & License
 
-* This software is intended strictly for **personal backup, preservation, and research purposes using hardware you legally own**. Do **not** upload, share, or distribute dumped BIOS ROMs or commercial game save files online.
+* This software is intended strictly for **personal backup, preservation, and research purposes using hardware you legally own**. Do **not** upload, share, or distribute dumped system data or commercial game save files online.
 
 ### Project License
-This software (`main.c` and `decode_pcfx.py`) is released and provided under the **[MIT License](LICENSE)**. For details, please refer to the [Open Source Initiative MIT License page](https://opensource.org "MIT License Open Source Initiative").
+This software (`main.c` and `decode_pcfx.py`) is released and provided under the **[MIT License](LICENSE)**. For details, please refer to the [Open Source Initiative MIT License page](https://opensource.org).
 
-* Copyright notice example: `Copyright (c) 2026 <Nyaf0039>`
+* Copyright notice example: `Copyright (c) 2026 Nyaf0039`
 * Permission is granted to freely use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, provided that the copyright and permission notices are retained. The software is provided "as is", without warranty of any kind, and the author assumes no liability for any damages arising from its use.
 * The pre-built CD-ROM binary links against `libpcfx` (derived from `liberis`), which is licensed under the MIT License. See [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) for details.
